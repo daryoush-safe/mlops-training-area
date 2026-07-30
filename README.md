@@ -110,13 +110,36 @@ new version of the registered model with the `candidate` alias. Promotion
 │   ├── prompts/pruner.py       # versioned prompt template + target format + parser
 │   ├── training/               # dataset, model/LoRA, train + evaluate entrypoints
 │   ├── evaluation/pruner.py    # pure metric functions (P/R/F1, exact match)
-│   └── registry/               # promotion (alias lifecycle) + register_pruner (gates)
+│   ├── registry/               # promotion (alias lifecycle) + register_pruner (gates)
+│   ├── artifacts/               # MinIO/S3 model storage + HF base-model mirroring
+│   ├── clients/                 # vLLM (OpenAI-compatible) + DBService HTTP clients
+│   ├── orchestration/           # LangGraph inference graph: prune → generate → execute → present
+│   └── serving/                 # FastAPI app exposing the graph as POST /stream-query (SSE)
 ├── flows/                      # Prefect flows: offline_data, training (wrap DVC stages + push)
 ├── reports/                    # prune/validation/train/eval/registration reports (git-tracked)
 └── tests/
 ```
 
-## Online part (planned, not implemented yet)
+## Online part: inference serving
+
+`src/sqlgen/serving/app.py` is a FastAPI app fronting a LangGraph inference graph
+(`src/sqlgen/orchestration/graph.py`): `prune_schema → generate_sql → execute_sql →
+retry_or_finish` (loops back to `generate_sql` on failure, up to a configured max) `→ present`
+or `handle_failure`. Both LLM nodes call an OpenAI-compatible vLLM endpoint
+(`clients/vllm.py`); `execute_sql` calls back out to **`fastapi_ms`'s `DBService`**
+(`clients/database.py`, `POST /api/v1/query`, bearer-token authenticated) to actually run the
+generated SQL against the user's connected database. Graph state is checkpointed to Postgres
+(`langgraph.checkpoint.postgres`) so a `thread_id` resumes a conversation.
+
+`POST /stream-query` streams the run as SSE. The client is `fastapi_ms`'s `ChatService`
+(`ChatService/src/infrastructure/ml/sse_sql_generator.py`), which relays those events straight
+through to the chat UI and persists the final result — this is the seam where the two repos
+meet at runtime. `make serve` (docker compose: `serving-init`, `vllm-pruner`, `vllm-sqlgen`,
+`inference-api`) runs the whole online stack locally; in the cluster this becomes the
+`ml` namespace's `pruner`/`sqlgen` `InferenceService`s + this FastAPI app, deployed from
+[`platform/`](../platform/) (see its README for the migration plan).
+
+## Feedback loop (planned, not implemented yet)
 
 Curated sqlgen outputs (user question + accepted generated SQL) will be labeled
 with the same `extract_used_schema()` core and land in `data/feedback/` as an
